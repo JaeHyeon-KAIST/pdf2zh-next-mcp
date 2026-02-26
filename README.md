@@ -29,6 +29,12 @@ The LLM sees every segment before translating — so terminology stays consisten
 uv tool install pdf2zh-next
 ```
 
+Verify installation:
+
+```bash
+pdf2zh_next --version
+```
+
 > You need [uv](https://docs.astral.sh/uv/) to install both pdf2zh-next and this server.
 
 ## Installation
@@ -74,7 +80,8 @@ Add to your Claude Desktop MCP config:
 {
   "mcpServers": {
     "pdf-translate": {
-      "command": "pdf2zh-next-mcp"
+      "command": "uvx",
+      "args": ["pdf2zh-next-mcp"]
     }
   }
 }
@@ -97,7 +104,7 @@ Add to your Claude Desktop MCP config:
 }
 ```
 
-> **Tip:** If Claude Desktop can't find `uv` or `pdf2zh-next-mcp`, use the absolute path (e.g., `/opt/homebrew/bin/uv` on macOS, `C:\Users\you\.local\bin\uv.exe` on Windows).
+> **Tip:** If Claude Desktop can't find `uvx`, use the absolute path (e.g., `/opt/homebrew/bin/uvx` on macOS, `C:\Users\you\.local\bin\uvx.exe` on Windows).
 
 ## Usage
 
