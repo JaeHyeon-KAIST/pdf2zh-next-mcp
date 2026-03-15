@@ -149,6 +149,7 @@ def _build_pdf2zh_cmd(
     cli_command: str,
     output_dir: Path,
     pool_max_workers: int = 0,
+    pages: str = "",
 ) -> list[str]:
     """pdf2zh_next CLI 명령어 리스트를 생성한다."""
     cmd = [
@@ -163,6 +164,8 @@ def _build_pdf2zh_cmd(
     ]
     if pool_max_workers > 0:
         cmd.extend(["--pool-max-workers", str(pool_max_workers)])
+    if pages:
+        cmd.extend(["--pages", pages])
     cmd.append(file)
     return cmd
 
@@ -333,6 +336,7 @@ def extract_segments(
     lang_in: str = "en",
     lang_out: str = "ko",
     output_dir: str = "",
+    pages: str = "",
 ) -> str:
     """PDF 파일에서 번역 대상 세그먼트를 추출합니다.
 
@@ -346,6 +350,9 @@ def extract_segments(
         lang_in: 원본 언어 코드 (기본값: en)
         lang_out: 번역 대상 언어 코드 (기본값: ko)
         output_dir: 출력 디렉토리 경로. 비어 있으면 입력 PDF와 같은 디렉토리에 저장.
+        pages: 번역할 페이지 범위. 비어 있으면 전체 페이지.
+            형식: '1-7,10' (1~7, 10페이지), '-5' (1~5), '3-' (3~끝).
+            참고문헌 등 특정 페이지를 제외하고 싶을 때 사용하세요.
     """
     # 바이너리 확인
     err = _check_binaries()
@@ -379,6 +386,7 @@ def extract_segments(
         "lang_in": lang_in,
         "lang_out": lang_out,
         "output_dir": str(resolved_output_dir.absolute()),
+        "pages": pages,
         "status": "extracting",
     }
     (session_dir / "meta.json").write_text(
@@ -394,6 +402,7 @@ def extract_segments(
         cli_command=cli_command,
         output_dir=pass1_output,
         pool_max_workers=1,  # 순서 보장
+        pages=pages,
     )
 
     thread = threading.Thread(
@@ -619,6 +628,7 @@ def assemble_translated(
     file = meta["file"]
     lang_in = meta["lang_in"]
     lang_out = meta["lang_out"]
+    pages = meta.get("pages", "")
     final_dir = Path(meta.get("output_dir", str(Path(file).parent)))
 
     # 번역 데이터 로드
@@ -677,6 +687,7 @@ def assemble_translated(
         lang_out=lang_out,
         cli_command=cli_command,
         output_dir=temp_output_dir,
+        pages=pages,
     )
 
     file_stem = Path(file).stem
