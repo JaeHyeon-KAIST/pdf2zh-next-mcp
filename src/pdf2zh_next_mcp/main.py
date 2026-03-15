@@ -8,11 +8,12 @@
 
 import json
 import os
-import platform
+import platform  # noqa: used for Windows detection
 import shlex
 import shutil
 import subprocess
-import tempfile
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -23,7 +24,10 @@ mcp = FastMCP("pdf2zh-next-mcp")
 SCRIPTS_DIR = Path(__file__).parent / "scripts"
 COLLECT_SCRIPT = SCRIPTS_DIR / "collect.py"
 LOOKUP_SCRIPT = SCRIPTS_DIR / "lookup.py"
-SESSIONS_DIR = Path(tempfile.gettempdir()) / "pdf2zh-mcp-sessions"
+
+# 페이지네이션: MCP tool result 25K 토큰 제한 대응
+# 69,000자 ≈ 23K 토큰 (보수적 3자/토큰 기준), 메타데이터/instruction 여유 2K
+MAX_RESPONSE_CHARS = 69000
 
 
 def _find_pdf2zh_binary() -> str | None:
@@ -131,10 +135,6 @@ def _check_binaries() -> str | None:
     return None
 
 
-def _get_session_dir(session_id: str) -> Path:
-    return SESSIONS_DIR / session_id
-
-
 def _build_cli_command(script: Path, *args: Path) -> str:
     """shlex.quote로 경로를 감싸서 공백/백슬래시에 안전한 CLI 커맨드 문자열을 생성한다."""
     parts = [shlex.quote(_get_python_bin()), shlex.quote(str(script))]
@@ -142,16 +142,15 @@ def _build_cli_command(script: Path, *args: Path) -> str:
     return " ".join(parts)
 
 
-def _run_pdf2zh(
+def _build_pdf2zh_cmd(
     file: str,
     lang_in: str,
     lang_out: str,
     cli_command: str,
     output_dir: Path,
     pool_max_workers: int = 0,
-    debug: bool = False,
-) -> subprocess.CompletedProcess:
-    """pdf2zh_next CLI를 실행한다."""
+) -> list[str]:
+    """pdf2zh_next CLI 명령어 리스트를 생성한다."""
     cmd = [
         _get_pdf2zh_bin(),
         "--clitranslator",
@@ -164,17 +163,76 @@ def _run_pdf2zh(
     ]
     if pool_max_workers > 0:
         cmd.extend(["--pool-max-workers", str(pool_max_workers)])
-    if debug:
-        cmd.append("--debug")
     cmd.append(file)
+    return cmd
 
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=600,  # 10분 타임아웃
-    )
+
+
+def _update_meta_status(meta_file: Path, status: str, **extra):
+    """meta.json의 status를 원자적으로 업데이트한다."""
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    meta["status"] = status
+    meta.update(extra)
+    meta_file.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+
+def _run_extraction_async(cmd, session_dir: Path, pass1_output: Path):
+    """백그라운드에서 pdf2zh-next Pass 1을 실행하고, 완료 시 meta.json을 업데이트한다."""
+    meta_file = session_dir / "meta.json"
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=1800
+        )
+        if result.returncode == 0:
+            _update_meta_status(meta_file, "extracted")
+        else:
+            _update_meta_status(
+                meta_file, "error",
+                error=result.stderr[-2000:] if result.stderr else "Unknown error",
+            )
+    except Exception as e:
+        _update_meta_status(meta_file, "error", error=str(e))
+    finally:
+        shutil.rmtree(pass1_output, ignore_errors=True)
+
+
+def _run_assembly_async(cmd, session_dir: Path, temp_output_dir: Path, final_dir: Path, file_stem: str, glossary_json: str):
+    """백그라운드에서 pdf2zh-next Pass 2를 실행하고, 완료 시 meta.json을 업데이트한다."""
+    meta_file = session_dir / "meta.json"
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=1800
+        )
+        if result.returncode != 0:
+            _update_meta_status(
+                meta_file, "error",
+                error=result.stderr[-2000:] if result.stderr else "PDF 조립 실패",
+            )
+            return
+
+        output_files = _collect_output_files(temp_output_dir, final_dir, file_stem, glossary_json)
+
+        if not output_files or ("mono" not in output_files and "dual" not in output_files):
+            _update_meta_status(
+                meta_file, "error",
+                error="PDF가 생성되지 않았습니다.",
+            )
+            return
+
+        # 원본 세그먼트 수 읽기
+        segments_file = session_dir / "segments.json"
+        segment_count = 0
+        if segments_file.exists():
+            segments = json.loads(segments_file.read_text(encoding="utf-8"))
+            segment_count = len(segments)
+
+        _update_meta_status(
+            meta_file, "assembled",
+            output=output_files,
+            segment_count=segment_count,
+        )
+    except Exception as e:
+        _update_meta_status(meta_file, "error", error=str(e))
 
 
 def _unique_path(path: Path) -> Path:
@@ -193,86 +251,6 @@ def _unique_path(path: Path) -> Path:
         if not new_path.exists():
             return new_path
         counter += 1
-
-
-# BabelDOC 디버그 작업 디렉토리
-_BABELDOC_WORKING_DIR = Path.home() / ".cache" / "babeldoc" / "working"
-
-
-def _extract_formula_hints(file_stem: str) -> dict[str, dict[str, str]]:
-    """translate_tracking.json에서 수식 플레이스홀더 → 원본 유니코드 매핑을 추출한다.
-
-    Returns:
-        {segment_text: {placeholder: formula_chars}} 형태의 딕셔너리.
-        예: {"some text {v1} here": {"{v1}": "[N+1, d]"}}
-    """
-    tracking_file = _BABELDOC_WORKING_DIR / file_stem / "translate_tracking.json"
-    if not tracking_file.exists():
-        return {}
-
-    try:
-        data = json.loads(tracking_file.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
-
-    # 세그먼트(input) → {placeholder: formula_chars} 매핑 구축
-    formula_map: dict[str, dict[str, str]] = {}
-    for page in data.get("page", []):
-        if page is None:
-            continue
-        for para in page.get("paragraph", []):
-            if para is None:
-                continue
-            placeholders = para.get("placeholders", [])
-            if not placeholders:
-                continue
-            input_text = para.get("input", "")
-            if not input_text:
-                continue
-            hints = {}
-            for ph in placeholders:
-                placeholder = ph.get("placeholder", "")
-                formula_chars = ph.get("formula_chars", "")
-                if placeholder and formula_chars:
-                    hints[placeholder] = formula_chars
-            if hints:
-                formula_map[input_text] = hints
-
-    return formula_map
-
-
-def _build_formula_hint_text(
-    segments: list[str], formula_map: dict[str, dict[str, str]]
-) -> str:
-    """세그먼트 목록과 수식 매핑으로부터 번역 힌트 텍스트를 생성한다."""
-    if not formula_map:
-        return ""
-
-    hints = []
-    for seg in segments:
-        seg_hints = formula_map.get(seg, {})
-        if seg_hints:
-            for placeholder, formula in seg_hints.items():
-                hints.append(f"  {placeholder} = {formula}")
-
-    if not hints:
-        return ""
-
-    # 중복 제거 (같은 매핑이 여러 세그먼트에 있을 수 있음)
-    unique_hints = list(dict.fromkeys(hints))
-    return (
-        "\n\n수식 참고 (Formula Reference):\n"
-        "아래는 각 플레이스홀더가 나타내는 실제 수식/기호입니다. "
-        "번역 시 문맥을 이해하는 데 참고하세요. 플레이스홀더 자체는 그대로 유지해야 합니다.\n"
-        + "\n".join(unique_hints)
-    )
-
-
-def _cleanup_debug_files(file_stem: str) -> None:
-    """BabelDOC 디버그 작업 디렉토리를 정리한다."""
-    debug_dir = _BABELDOC_WORKING_DIR / file_stem
-    if debug_dir.exists():
-        shutil.rmtree(debug_dir, ignore_errors=True)
 
 
 def _collect_output_files(
@@ -328,25 +306,45 @@ def _collect_output_files(
     return output_files
 
 
+def _build_translation_instruction(segment_count: int, lang_in: str, lang_out: str, session_dir: str) -> str:
+    """번역 instruction을 생성한다."""
+    return (
+        f"위 {segment_count}개 세그먼트를 [{lang_in}]에서 [{lang_out}]로 번역해주세요.\n\n"
+        "번역 전에 반드시:\n"
+        "1. 모든 세그먼트를 먼저 읽고 핵심 전문 용어를 파악하세요\n"
+        "2. 일관된 용어를 사용하여 번역하세요\n"
+        "3. 일부 세그먼트는 페이지 경계에서 문장이 잘려 있을 수 있습니다. "
+        "앞뒤 세그먼트를 참고하여 자연스럽게 이어지도록 번역하세요\n\n"
+        "규칙:\n"
+        "- {v0}, {v1} 등의 수식 플레이스홀더는 절대 변경하지 마세요\n"
+        "- 학술 논문에 적합한 격식체를 사용하세요\n"
+        "- 널리 알려진 고유명사나 약어는 원문 그대로 유지하세요\n"
+        "- 참고문헌(References/Bibliography) 섹션의 세그먼트는 번역하지 않고 원문 텍스트를 그대로 반환하세요. "
+        "저자명, 저널명, DOI 등이 변경되면 인용 추적이 불가능해집니다\n\n"
+        f"1. 모든 세그먼트를 번역한 후 save_translated_segments(session_dir, segments_json) 툴로 저장하세요.\n"
+        "   여러 번 호출하면 누적 저장됩니다.\n"
+        f"2. assemble_translated(session_dir, glossary_json) 툴을 호출하세요. session_dir: {session_dir}"
+    )
+
+
 @mcp.tool()
 def extract_segments(
     file: str,
     lang_in: str = "en",
     lang_out: str = "ko",
-    mode: str = "basic",
     output_dir: str = "",
 ) -> str:
-    """PDF에서 번역 대상 텍스트 세그먼트를 추출합니다.
+    """PDF 파일에서 번역 대상 세그먼트를 추출합니다.
 
-    pdf2zh-next로 레이아웃을 분석하고 번역이 필요한 텍스트 세그먼트를 추출합니다.
-    반환된 세그먼트를 번역한 후 assemble_translated 툴에 전달해주세요.
-    중요: {v0}, {v1} 같은 수식 플레이스홀더는 그대로 유지해주세요.
+    백그라운드에서 비동기로 실행됩니다. 반환된 session_dir로
+    check_extraction_status를 호출하여 완료 여부를 확인하세요.
 
     Args:
-        file: PDF 파일의 절대 경로
+        file: PDF 파일의 로컬 절대 경로. 예: /Users/username/Downloads/paper.pdf
+            주의: 반드시 사용자가 메시지에 입력한 로컬 경로를 사용하세요.
+            첨부 파일의 내부 경로(/mnt/user-data/uploads/...)는 사용할 수 없습니다.
         lang_in: 원본 언어 코드 (기본값: en)
         lang_out: 번역 대상 언어 코드 (기본값: ko)
-        mode: 번역 모드. "basic"(텍스트만) 또는 "visual"(PDF 첨부 시각 맥락 활용 + 용어집 저장)
         output_dir: 출력 디렉토리 경로. 비어 있으면 입력 PDF와 같은 디렉토리에 저장.
     """
     # 바이너리 확인
@@ -361,15 +359,19 @@ def extract_segments(
             ensure_ascii=False,
         )
 
-    # 세션 생성
-    session_id = uuid.uuid4().hex[:12]
-    session_dir = _get_session_dir(session_id)
-    session_dir.mkdir(parents=True, exist_ok=True)
-
     # 출력 디렉토리 결정
     resolved_output_dir = Path(output_dir) if output_dir else file_path.parent
     if output_dir and not resolved_output_dir.exists():
         resolved_output_dir.mkdir(parents=True, exist_ok=True)
+
+    # 세션 생성 (출력 디렉토리에 세션 폴더 생성)
+    session_id = uuid.uuid4().hex[:12]
+    session_dir = resolved_output_dir / f"pdf2zh-sessions-{session_id}"
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    segments_file = session_dir / "segments.json"
+    pass1_output = session_dir / "pass1_output"
+    pass1_output.mkdir(exist_ok=True)
 
     # 세션 메타데이터 저장
     meta = {
@@ -377,131 +379,238 @@ def extract_segments(
         "lang_in": lang_in,
         "lang_out": lang_out,
         "output_dir": str(resolved_output_dir.absolute()),
+        "status": "extracting",
     }
     (session_dir / "meta.json").write_text(
         json.dumps(meta, ensure_ascii=False), encoding="utf-8"
     )
 
-    segments_file = session_dir / "segments.json"
-    pass1_output = session_dir / "pass1_output"
-    pass1_output.mkdir(exist_ok=True)
-
-    # Pass 1: 세그먼트 수집 (--debug로 수식 매핑 정보도 생성)
+    # Pass 1: 비동기로 세그먼트 수집
     cli_command = _build_cli_command(COLLECT_SCRIPT, segments_file)
-    result = _run_pdf2zh(
+    cmd = _build_pdf2zh_cmd(
         file=str(file_path.absolute()),
         lang_in=lang_in,
         lang_out=lang_out,
         cli_command=cli_command,
         output_dir=pass1_output,
         pool_max_workers=1,  # 순서 보장
-        debug=True,
     )
 
-    if result.returncode != 0:
-        return json.dumps(
-            {
-                "status": "error",
-                "message": "pdf2zh-next 실행 실패",
-                "stderr": result.stderr[-2000:] if result.stderr else "",
-            },
-            ensure_ascii=False,
-        )
-
-    if not segments_file.exists():
-        return json.dumps(
-            {"status": "error", "message": "세그먼트가 추출되지 않았습니다."},
-            ensure_ascii=False,
-        )
-
-    segments = json.loads(segments_file.read_text(encoding="utf-8"))
-
-    # 수식 힌트 추출 (--debug로 생성된 translate_tracking.json에서)
-    file_stem = file_path.stem
-    formula_map = _extract_formula_hints(file_stem)
-    formula_hint_text = _build_formula_hint_text(segments, formula_map)
-
-    # 디버그 파일 및 Pass 1 출력물 정리
-    _cleanup_debug_files(file_stem)
-    shutil.rmtree(pass1_output, ignore_errors=True)
-
-    # 공통 instruction (두 모드 동일)
-    common_instruction = (
-        f"위 {len(segments)}개 세그먼트를 [{lang_in}]에서 [{lang_out}]로 번역해주세요.\n\n"
-        "번역 전에 반드시:\n"
-        "1. 모든 세그먼트를 먼저 읽고 핵심 전문 용어를 파악하세요\n"
-        "2. 일관된 용어를 사용하여 번역하세요\n"
-        "3. 일부 세그먼트는 페이지 경계에서 문장이 잘려 있을 수 있습니다. "
-        "앞뒤 세그먼트를 참고하여 자연스럽게 이어지도록 번역하세요\n\n"
-        "규칙:\n"
-        "- {v0}, {v1} 등의 수식 플레이스홀더는 절대 변경하지 마세요\n"
-        "- 학술 논문에 적합한 격식체를 사용하세요\n"
-        "- 널리 알려진 고유명사나 약어는 원문 그대로 유지하세요\n"
+    thread = threading.Thread(
+        target=_run_extraction_async,
+        args=(cmd, session_dir, pass1_output),
+        daemon=True,
     )
-
-    if mode == "visual":
-        instruction = (
-            common_instruction
-            + "\n첨부된 PDF를 참고하여 그림, 표, 수식의 시각적 맥락을 반영해서 번역하세요.\n\n"
-            "출력 형식:\n"
-            "1. 먼저 용어집을 JSON 객체로 출력하세요: "
-            '{"term": "번역", ...}\n'
-            f"2. 그 다음 번역된 {len(segments)}개 세그먼트를 JSON 배열로 출력하세요\n"
-            "3. assemble_translated 툴을 호출하여 session_id, "
-            "translated_segments_json, glossary_json을 전달해주세요."
-        )
-    else:
-        instruction = (
-            common_instruction
-            + f"\n번역된 {len(segments)}개 세그먼트를 JSON 배열로 출력 후 "
-            "assemble_translated 툴을 호출하여 "
-            "session_id와 translated_segments_json을 전달해주세요."
-        )
-
-    # 수식 힌트를 모든 모드에 추가
-    if formula_hint_text:
-        instruction += formula_hint_text
+    thread.start()
 
     return json.dumps(
         {
-            "status": "success",
-            "session_id": session_id,
-            "segment_count": len(segments),
-            "segments": segments,
-            "mode": mode,
-            "instruction": instruction,
+            "status": "processing",
+            "session_dir": str(session_dir),
+            "instruction": (
+                "세그먼트 추출이 시작되었습니다. "
+                f"check_extraction_status(session_dir) 를 호출하여 완료를 확인하세요. "
+                f"session_dir: {session_dir}"
+            ),
         },
         ensure_ascii=False,
     )
 
 
 @mcp.tool()
+def check_extraction_status(
+    session_dir: str,
+    offset: int = 0,
+) -> str:
+    """세그먼트 추출 진행 상황을 확인합니다.
+
+    extract_segments 호출 후 이 툴을 호출하여 완료를 확인하세요.
+    서버가 내부에서 대기 후 응답하므로 별도 대기 불필요합니다.
+    완료되면 세그먼트와 번역 instruction을 반환합니다.
+
+    Args:
+        session_dir: extract_segments에서 반환된 세션 디렉토리 경로
+        offset: 세그먼트 시작 인덱스 (기본값: 0). 세그먼트가 많을 때 나눠서 가져올 수 있습니다.
+    """
+    session_path = Path(session_dir)
+    meta_file = session_path / "meta.json"
+
+    if not meta_file.exists():
+        return json.dumps(
+            {"status": "error", "message": f"세션을 찾을 수 없습니다: {session_dir}"},
+            ensure_ascii=False,
+        )
+
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    status = meta.get("status", "unknown")
+
+    # 진행 중 → 30초 대기 후 확인
+    if status == "extracting":
+        time.sleep(30)
+
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        status = meta.get("status", "unknown")
+
+        if status == "extracting":
+            segments_file = session_path / "segments.json"
+            collected = 0
+            if segments_file.exists():
+                try:
+                    segs = json.loads(segments_file.read_text(encoding="utf-8"))
+                    collected = len(segs)
+                except (json.JSONDecodeError, OSError):
+                    pass
+            return json.dumps(
+                {"status": "extracting", "collected": collected},
+                ensure_ascii=False,
+            )
+
+        # 대기 중 완료/에러로 전환됐으면 아래에서 처리
+
+    # 에러
+    if status == "error":
+        error_msg = meta.get("error", "알 수 없는 오류")
+        # 세션 정리
+        shutil.rmtree(session_path, ignore_errors=True)
+        return json.dumps(
+            {"status": "error", "message": f"세그먼트 추출 실패: {error_msg}"},
+            ensure_ascii=False,
+        )
+
+    # 완료
+    if status == "extracted":
+        segments_file = session_path / "segments.json"
+        if not segments_file.exists():
+            return json.dumps(
+                {"status": "error", "message": "세그먼트 파일을 찾을 수 없습니다."},
+                ensure_ascii=False,
+            )
+
+        all_segments = json.loads(segments_file.read_text(encoding="utf-8"))
+        total = len(all_segments)
+
+        # 동적 페이지네이션: 문자 수 기반으로 25K 토큰 제한 내에 맞춤
+        page_segments = []
+        char_count = 0
+        for seg in all_segments[offset:]:
+            seg_len = len(seg) + 4  # 따옴표 + 콤마 + 공백
+            if char_count + seg_len > MAX_RESPONSE_CHARS and page_segments:
+                break
+            page_segments.append(seg)
+            char_count += seg_len
+        has_more = (offset + len(page_segments)) < total
+
+        lang_in = meta.get("lang_in", "en")
+        lang_out = meta.get("lang_out", "ko")
+
+        result = {
+            "status": "done",
+            "segment_count": total,
+            "offset": offset,
+            "returned": len(page_segments),
+            "has_more": has_more,
+            "segments": page_segments,
+        }
+
+        # 첫 페이지에만 instruction 포함
+        if offset == 0:
+            result["instruction"] = _build_translation_instruction(
+                total, lang_in, lang_out, session_dir
+            )
+
+        # 다음 페이지 안내
+        if has_more:
+            next_offset = offset + len(page_segments)
+            result["next_instruction"] = (
+                f"세그먼트가 더 있습니다. check_extraction_status(session_dir, offset={next_offset}) "
+                f"를 호출하여 나머지 세그먼트를 가져오세요."
+            )
+
+        return json.dumps(result, ensure_ascii=False)
+
+    return json.dumps(
+        {"status": "error", "message": f"알 수 없는 상태: {status}"},
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def save_translated_segments(
+    session_dir: str,
+    segments_json: str,
+) -> str:
+    """번역된 세그먼트를 세션에 저장합니다.
+
+    여러 번 호출하면 기존 세그먼트에 누적됩니다.
+    모든 세그먼트 저장 후 assemble_translated를 호출하세요.
+
+    Args:
+        session_dir: extract_segments에서 반환된 세션 디렉토리 경로
+        segments_json: 번역된 세그먼트 JSON 배열 문자열
+    """
+    session_path = Path(session_dir)
+    if not session_path.exists():
+        return json.dumps(
+            {"status": "error", "message": f"세션 디렉토리를 찾을 수 없습니다: {session_dir}"},
+            ensure_ascii=False,
+        )
+
+    try:
+        new_segments = json.loads(segments_json)
+    except json.JSONDecodeError as e:
+        return json.dumps(
+            {"status": "error", "message": f"segments_json 파싱 실패: {e}"},
+            ensure_ascii=False,
+        )
+
+    if not isinstance(new_segments, list):
+        return json.dumps(
+            {"status": "error", "message": "segments_json은 JSON 배열이어야 합니다."},
+            ensure_ascii=False,
+        )
+
+    trans_path = session_path / "translated_segments.json"
+
+    # 기존 세그먼트가 있으면 누적
+    if trans_path.exists():
+        existing = json.loads(trans_path.read_text(encoding="utf-8"))
+        existing.extend(new_segments)
+    else:
+        existing = new_segments
+
+    trans_path.write_text(json.dumps(existing, ensure_ascii=False), encoding="utf-8")
+
+    return json.dumps(
+        {"status": "success", "saved_count": len(existing), "new_count": len(new_segments)},
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
 def assemble_translated(
-    session_id: str,
-    translated_segments_json: str,
+    session_dir: str,
     glossary_json: str = "",
 ) -> str:
     """번역된 세그먼트로 최종 PDF를 생성합니다.
 
-    extract_segments에서 받은 session_id와 번역된 세그먼트 배열을 전달하면,
-    pdf2zh-next가 번역을 주입하여 최종 PDF를 조립합니다.
+    백그라운드에서 비동기로 실행됩니다. 반환된 session_dir로
+    check_assembly_status를 호출하여 완료 여부를 확인하세요.
 
     Args:
-        session_id: extract_segments에서 반환된 세션 ID
-        translated_segments_json: 번역된 세그먼트의 JSON 배열 문자열
-        glossary_json: (선택) 용어집 JSON 문자열. visual 모드에서 생성된 용어집.
+        session_dir: extract_segments에서 반환된 세션 디렉토리 경로
+        glossary_json: (선택) 용어집 JSON 문자열. 번역 시 생성된 용어집.
     """
     # 바이너리 확인
     err = _check_binaries()
     if err:
         return err
 
-    session_dir = _get_session_dir(session_id)
-    meta_file = session_dir / "meta.json"
+    session_path = Path(session_dir)
+    meta_file = session_path / "meta.json"
 
     if not meta_file.exists():
         return json.dumps(
-            {"status": "error", "message": f"세션을 찾을 수 없습니다: {session_id}"},
+            {"status": "error", "message": f"세션을 찾을 수 없습니다: {session_dir}"},
             ensure_ascii=False,
         )
 
@@ -512,12 +621,18 @@ def assemble_translated(
     lang_out = meta["lang_out"]
     final_dir = Path(meta.get("output_dir", str(Path(file).parent)))
 
-    # 번역 파싱
+    # 번역 데이터 로드
+    trans_path = session_path / "translated_segments.json"
+    if not trans_path.exists():
+        return json.dumps(
+            {"status": "error", "message": f"세션 디렉토리에 translated_segments.json이 없습니다: {session_dir}. save_translated_segments 툴로 저장해주세요."},
+            ensure_ascii=False,
+        )
     try:
-        translated = json.loads(translated_segments_json)
+        translated = json.loads(trans_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
         return json.dumps(
-            {"status": "error", "message": f"JSON 파싱 실패: {e}"},
+            {"status": "error", "message": f"번역 파일 JSON 파싱 실패: {e}"},
             ensure_ascii=False,
         )
 
@@ -528,7 +643,7 @@ def assemble_translated(
         )
 
     # 원본 세그먼트 로드
-    segments_file = session_dir / "segments.json"
+    segments_file = session_path / "segments.json"
     segments = json.loads(segments_file.read_text(encoding="utf-8"))
 
     if len(translated) != len(segments):
@@ -542,18 +657,21 @@ def assemble_translated(
 
     # 번역 딕셔너리 생성 + 저장
     translations = dict(zip(segments, translated))
-    translations_file = session_dir / "translations.json"
+    translations_file = session_path / "translations.json"
     translations_file.write_text(
         json.dumps(translations, ensure_ascii=False), encoding="utf-8"
     )
 
     # 임시 출력 디렉토리 (pdf2zh-next가 여기에 생성 → 최종 위치로 이동)
-    temp_output_dir = session_dir / "pass2_output"
+    temp_output_dir = session_path / "pass2_output"
     temp_output_dir.mkdir(exist_ok=True)
 
-    # Pass 2: PDF 조립
+    # meta.json 상태 업데이트
+    _update_meta_status(meta_file, "assembling")
+
+    # Pass 2: 비동기로 PDF 조립
     cli_command = _build_cli_command(LOOKUP_SCRIPT, translations_file)
-    result = _run_pdf2zh(
+    cmd = _build_pdf2zh_cmd(
         file=file,
         lang_in=lang_in,
         lang_out=lang_out,
@@ -561,41 +679,95 @@ def assemble_translated(
         output_dir=temp_output_dir,
     )
 
-    if result.returncode != 0:
-        return json.dumps(
-            {
-                "status": "error",
-                "message": "pdf2zh-next PDF 조립 실패",
-                "stderr": result.stderr[-2000:] if result.stderr else "",
-            },
-            ensure_ascii=False,
-        )
-
-    # 생성된 PDF를 최종 디렉토리로 이동 (번호 붙이기)
     file_stem = Path(file).stem
-    output_files = _collect_output_files(
-        temp_output_dir, final_dir, file_stem, glossary_json
+    thread = threading.Thread(
+        target=_run_assembly_async,
+        args=(cmd, session_path, temp_output_dir, final_dir, file_stem, glossary_json),
+        daemon=True,
     )
-
-    if not output_files or ("mono" not in output_files and "dual" not in output_files):
-        return json.dumps(
-            {
-                "status": "error",
-                "message": "PDF가 생성되지 않았습니다. pdf2zh-next 출력을 확인해주세요.",
-                "stderr": result.stderr[-2000:] if result.stderr else "",
-            },
-            ensure_ascii=False,
-        )
-
-    # 세션 정리
-    shutil.rmtree(session_dir, ignore_errors=True)
+    thread.start()
 
     return json.dumps(
         {
-            "status": "success",
-            "message": f"번역 완료! {len(segments)}개 세그먼트 처리됨.",
-            "output": output_files,
+            "status": "processing",
+            "session_dir": str(session_path),
+            "instruction": (
+                "PDF 조립이 시작되었습니다. "
+                f"check_assembly_status(session_dir) 를 호출하여 완료를 확인하세요. "
+                f"session_dir: {session_dir}"
+            ),
         },
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def check_assembly_status(
+    session_dir: str,
+) -> str:
+    """PDF 조립 진행 상황을 확인합니다.
+
+    assemble_translated 호출 후 이 툴을 호출하여 완료를 확인하세요.
+    서버가 내부에서 대기 후 응답하므로 별도 대기 불필요합니다.
+
+    Args:
+        session_dir: extract_segments에서 반환된 세션 디렉토리 경로
+    """
+    session_path = Path(session_dir)
+    meta_file = session_path / "meta.json"
+
+    if not meta_file.exists():
+        return json.dumps(
+            {"status": "error", "message": f"세션을 찾을 수 없습니다: {session_dir}"},
+            ensure_ascii=False,
+        )
+
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    status = meta.get("status", "unknown")
+
+    # 진행 중 → 30초 대기 후 다시 확인
+    if status == "assembling":
+        time.sleep(30)
+
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        status = meta.get("status", "unknown")
+
+        if status == "assembling":
+            return json.dumps(
+                {"status": "assembling"},
+                ensure_ascii=False,
+            )
+
+        # 대기 중 완료/에러로 전환됐으면 아래에서 처리
+
+    # 에러
+    if status == "error":
+        error_msg = meta.get("error", "알 수 없는 오류")
+        shutil.rmtree(session_path, ignore_errors=True)
+        return json.dumps(
+            {"status": "error", "message": f"PDF 조립 실패: {error_msg}"},
+            ensure_ascii=False,
+        )
+
+    # 완료
+    if status == "assembled":
+        output_files = meta.get("output", {})
+        segment_count = meta.get("segment_count", 0)
+
+        # 세션 정리
+        shutil.rmtree(session_path, ignore_errors=True)
+
+        return json.dumps(
+            {
+                "status": "success",
+                "message": f"번역 완료! {segment_count}개 세그먼트 처리됨.",
+                "output": output_files,
+            },
+            ensure_ascii=False,
+        )
+
+    return json.dumps(
+        {"status": "error", "message": f"알 수 없는 상태: {status}"},
         ensure_ascii=False,
     )
 

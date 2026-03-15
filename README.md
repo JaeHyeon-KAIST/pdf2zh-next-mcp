@@ -3,15 +3,17 @@
 [![PyPI](https://img.shields.io/pypi/v/pdf2zh-next-mcp)](https://pypi.org/project/pdf2zh-next-mcp/)
 [![License](https://img.shields.io/pypi/l/pdf2zh-next-mcp)](LICENSE)
 
-MCP server for PDF translation using [pdf2zh-next](https://github.com/funstory-ai/BabelDOC) as the PDF processing backend.
+MCP server for PDF translation using [pdf2zh-next](https://github.com/funstory-ai/BabelDOC) as the PDF processing backend. Designed for **Claude Desktop**.
 
 Instead of translating each segment independently (which loses context), this server extracts all segments at once and lets the LLM translate them together — preserving terminology consistency and context across the entire document.
+
+> **Using Claude Code?** Check out [pdf2zh-next-skill](https://github.com/JaeHyeon-KAIST/pdf2zh-next-skill) — a lightweight skill-based approach without MCP overhead. It handles large PDFs better by leveraging Claude Code's direct file I/O and auto-continuation.
 
 ## How it works
 
 ```
 ┌─────────────────────────────────────────────────┐
-│  MCP Client (Claude Desktop, Claude Code, etc.) │
+│  Claude Desktop                                  │
 │                                                  │
 │  1. extract_segments  ──→  segments + formulas   │
 │  2. LLM translates all segments at once          │
@@ -61,14 +63,6 @@ uv sync
 
 ## Setup
 
-### Claude Code
-
-```bash
-claude mcp add pdf-translate -- pdf2zh-next-mcp
-```
-
-### Claude Desktop
-
 Add to your Claude Desktop MCP config:
 
 - **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
@@ -108,10 +102,6 @@ Add to your Claude Desktop MCP config:
 
 ## Usage
 
-### Basic mode (default)
-
-Text-only translation. The LLM reads all segments first, identifies key terms, then translates with consistent terminology.
-
 Just ask:
 
 > "Translate this PDF to Korean: /path/to/paper.pdf"
@@ -121,18 +111,15 @@ Behind the scenes:
 2. The LLM translates everything at once (with full context)
 3. `assemble_translated` injects translations and generates the final PDF
 
-### Visual mode
-
-Uses the attached PDF for visual context — the LLM can see figures, tables, and formulas. Also saves a terminology glossary.
-
-1. **Attach the PDF to the chat** (drag-and-drop)
-2. Ask: "Translate this PDF to Korean in visual mode"
-3. The LLM creates a glossary, references the visuals, and translates all segments
-
-Visual mode outputs:
+Output files:
 - `*-mono.pdf` — translated PDF
 - `*-dual.pdf` — bilingual side-by-side
 - `*-glossary.json` — terminology glossary
+
+## Limitations
+
+- **Large PDFs (~30+ pages):** Claude Desktop has a per-turn output token limit. For documents with many segments, the translation may fail mid-process with "response could not be fully generated". For large PDFs, use [pdf2zh-next-skill](https://github.com/JaeHyeon-KAIST/pdf2zh-next-skill) with Claude Code instead.
+- **MCP tool result size:** Segments are paginated to stay within Claude Desktop's 25K token limit per tool response. This is handled automatically.
 
 ## Troubleshooting
 
